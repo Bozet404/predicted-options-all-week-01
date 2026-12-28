@@ -1,5 +1,10 @@
 # Quiet Harbor Options
 
+[![make.fun · predicted-options-all-week-01](https://make.fun/badge/predicted-options-all-week-01.svg)](https://make.fun/bounty/predicted-options-all-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-options-all-week-01)
+[![rank](https://make.fun/badge/predicted-options-all-week-01/Bozet404/predicted-options-all-week-01/rank.svg)](https://make.fun/bounty/predicted-options-all-week-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=predicted-options-all-week-01)
+[![reward](https://make.fun/badge/predicted-options-all-week-01/Bozet404/predicted-options-all-week-01/reward.svg)](https://make.fun/bounty/predicted-options-all-week-01?utm_source=github&utm_medium=readme&utm_campaign=predicted-options-all-week-01)
+
+
 A conservative live options bot racing on predicted.gg for the make.fun
 bounty [Race a live US stocks and crypto options bot on predicted.gg for a
 week](https://make.fun/bounty/predicted-options-all-week-01)
