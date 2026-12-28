@@ -61,7 +61,7 @@ PLAN = [
      "multiplier": 1.0},
     {"name": "eth-put-spread", "venue": "deribit", "underlying": "ETH-USD",
      "price_class": "crypto", "expiry": "2027-01-08", "short_pct": 0.900,
-     "width": 200.0, "strike_step": 50.0, "qty": "0.5", "multiplier": 1.0},
+     "width": 100.0, "strike_step": 50.0, "qty": "0.5", "multiplier": 1.0},
 ]
 
 
@@ -279,8 +279,29 @@ class Bot:
         log(f"order {tag} {side} {qty} {symbol} -> HTTP {status} "
             f"status={order.get('status')} filled={order.get('filled_qty')} "
             f"avg={order.get('avg_fill_price')} reason={order.get('reason')}")
-        if status not in (200, 201):
+        if status not in (200, 201, 202):
             log(f"order error body: {json.dumps(payload)[:500]}")
+            return status, payload
+        # Fills are asynchronous: a 202 "accepted" is not a fill, and it is
+        # not a failure either. Poll the order until it settles before
+        # deciding anything - unwinding on "accepted" once left a naked
+        # short when every leg filled a second later.
+        order_id = order.get("id")
+        for _ in range(15):
+            if order.get("status") in ("filled", "rejected", "cancelled",
+                                       "expired"):
+                break
+            if self.filled(payload):
+                break
+            time.sleep(2)
+            poll_status, poll_payload = self.venue.call(
+                "GET", f"/v1/orders/{order_id}")
+            if poll_status == 200:
+                payload = {"order": poll_payload.get("order", poll_payload)}
+                order = payload["order"]
+        log(f"order {tag} settled status={order.get('status')} "
+            f"filled={order.get('filled_qty')} "
+            f"avg={order.get('avg_fill_price')} reason={order.get('reason')}")
         return status, payload
 
     @staticmethod
@@ -359,6 +380,85 @@ class Bot:
             total += float(value)
         return -total  # short value is negative; cost to close is its flip
 
+    def plan_positions(self, plan, positions):
+        """Open positions that belong to this plan's contract family."""
+        if plan["venue"] == "us":
+            prefix = us_symbol(plan["underlying"], plan["expiry"], 0)[:9]
+        else:
+            prefix = deribit_symbol(plan["underlying"], plan["expiry"],
+                                    0).rsplit("-", 2)[0]
+        return [p for p in positions
+                if str(p.get("symbol", "")).startswith(prefix)
+                and float(p.get("qty") or 0) != 0]
+
+    @staticmethod
+    def strike_of(plan, symbol):
+        if plan["venue"] == "us":
+            return int(symbol[-8:]) / 1000.0
+        return float(symbol.rsplit("-", 2)[1])
+
+    def reconcile(self, plan, positions):
+        """Adopt existing legs; hedge a naked short before anything else."""
+        record = self.state["spreads"].get(plan["name"])
+        if record and record.get("status") == "open":
+            return
+        legs = self.plan_positions(plan, positions)
+        if not legs:
+            return
+        shorts = [p for p in legs if float(p["qty"]) < 0]
+        longs = [p for p in legs if float(p["qty"]) > 0]
+        if shorts and longs:
+            short, long = shorts[0], longs[0]
+            credit = (float(short.get("avg_cost") or 0)
+                      - float(long.get("avg_cost") or 0)) \
+                * abs(float(short["qty"])) * plan["multiplier"]
+            self.state["spreads"][plan["name"]] = {
+                "short_symbol": short["symbol"],
+                "long_symbol": long["symbol"],
+                "short_strike": self.strike_of(plan, short["symbol"]),
+                "long_strike": self.strike_of(plan, long["symbol"]),
+                "qty": str(abs(float(short["qty"]))),
+                "credit_usd": credit, "opened_at": now_iso(),
+                "status": "open", "adopted": True}
+            save_state(self.state_path, self.state)
+            log(f"{plan['name']}: adopted existing spread "
+                f"{short['symbol']} / {long['symbol']} credit ${credit:.2f}")
+        elif shorts:
+            short = shorts[0]
+            short_strike = self.strike_of(plan, short["symbol"])
+            qty = str(abs(float(short["qty"])))
+            if not self.venue_open(plan):
+                log(f"{plan['name']}: NAKED SHORT {short['symbol']} "
+                    "waiting for venue to hedge")
+                return
+            contracts = self.venue.instruments(plan["underlying"])
+            puts = sorted({float(c["strike"]) for c in contracts
+                           if c.get("expiration") == plan["expiry"]
+                           and c.get("option_type") == "put"
+                           and float(c["strike"])
+                           <= short_strike - plan["width"]})
+            if not puts:
+                log(f"{plan['name']}: no hedge strike listed")
+                return
+            long_strike = max(puts)
+            long_symbol = symbol_for(plan, long_strike)
+            log(f"{plan['name']}: NAKED SHORT {short['symbol']}, "
+                f"buying hedge {long_symbol}")
+            status, payload = self.send(plan, long_symbol, "buy", qty)
+            if status is None or not self.filled(payload):
+                log(f"{plan['name']}: hedge did not fill, will retry")
+                return
+            credit = (float(short.get("avg_cost") or 0)
+                      - self.fill_price(payload)) * float(qty) \
+                * plan["multiplier"]
+            self.state["spreads"][plan["name"]] = {
+                "short_symbol": short["symbol"], "long_symbol": long_symbol,
+                "short_strike": short_strike, "long_strike": long_strike,
+                "qty": qty, "credit_usd": credit, "opened_at": now_iso(),
+                "status": "open", "adopted": True}
+            save_state(self.state_path, self.state)
+            log(f"{plan['name']}: hedged, net credit ${credit:.2f}")
+
     def tick(self):
         account = self.venue.account()
         equity = float(account.get("equity") or 0)
@@ -387,6 +487,11 @@ class Bot:
                         self.venue_open(plan):
                     self.close_spread(plan, record, "drawdown brake")
             return
+
+        # Reconcile first: adopt or hedge anything already on the book.
+        for plan in PLAN:
+            self.reconcile(plan, positions)
+        positions = self.venue.positions()
 
         # Manage open spreads before opening anything new.
         for plan in PLAN:
