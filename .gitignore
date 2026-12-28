@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.env
+quiet-harbor-state.json
+quiet-harbor-bot.log
+output/
